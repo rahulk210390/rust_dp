@@ -1,0 +1,31 @@
+[package]
+name = "rust_dp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ahash = "0.8.17"
+anyhow = "1.0.105"
+axum = "0.8.9"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+flume = "0.12.0"
+memchr = "2.8.4"
+mimalloc = "0.1.52"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# ---- Performance profiles -------------------------------------------------
+[profile.release]
+opt-level = 3
+lto = "fat"          # whole-program optimisation across crates
+codegen-units = 1    # better inlining, slower compile
+panic = "abort"      # no unwinding tables; smaller + faster hot paths
+debug = "line-tables-only"  # keep symbols for profilers (perf/VTune/samply)
+
+[profile.dev.package."*"]
+opt-level = 2        # optimise dependencies even in debug builds

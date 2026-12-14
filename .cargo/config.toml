@@ -1,0 +1,4 @@
+# Compile for the CPU you're running on (AVX2 etc.). Remove this when
+# building binaries to ship to other machines.
+[build]
+rustflags = ["-C", "target-cpu=native"]
