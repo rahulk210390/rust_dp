@@ -102,6 +102,9 @@ struct GenArgs {
     /// Number of distinct keys.
     #[arg(long, default_value_t = 10_000)]
     keys: u64,
+    /// Key skew: 1 = uniform, 4 = about 10% of events hit one of 10k keys.
+    #[arg(long, default_value_t = 1.0)]
+    skew: f64,
 }
 
 fn main() -> Result<()> {
@@ -121,6 +124,7 @@ fn main() -> Result<()> {
                 rate: a.rate,
                 duration: Duration::from_secs(a.duration_secs),
                 keys: a.keys.max(1),
+                skew: a.skew.max(1.0),
             }))
         }
     }

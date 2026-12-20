@@ -1,4 +1,4 @@
-﻿//! Stage 2: parse + validate + partition (dedicated OS threads).
+//! Stage 2: parse + validate + partition (dedicated OS threads).
 //!
 //! JSON decoding is CPU-bound, so it runs on plain threads rather than the
 //! async runtime (it would otherwise starve network I/O). Workers compete
@@ -43,6 +43,8 @@ fn parse_worker(rx: flume::Receiver<Bytes>, shard_txs: Vec<flume::Sender<Vec<Eve
     // Ends when every ingest sender is dropped and the channel is drained.
     while let Ok(chunk) = rx.recv() {
         Metrics::add(&METRICS.chunks_in, 1);
+        #[cfg(debug_assertions)]
+        test_stall(&chunk);
         let r = parse_chunk(&chunk, &hasher, &mut batches, ts_ceiling());
         Metrics::add(&METRICS.events_ok, r.ok);
         Metrics::add(&METRICS.events_bad, r.bad);
@@ -62,6 +64,17 @@ fn parse_worker(rx: flume::Receiver<Bytes>, shard_txs: Vec<flume::Sender<Vec<Eve
     }
 }
 
+/// Fault injection for `tests/pipeline.rs`; compiled out of release builds.
+/// Sleeps before parsing any chunk that contains the key `stall-parser`.
+#[cfg(debug_assertions)]
+fn test_stall(chunk: &[u8]) {
+    if let Ok(ms) = std::env::var("RUST_DP_TEST_STALL_MS")
+        && memchr::memmem::find(chunk, b"\"stall-parser\"").is_some()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap_or(0)));
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct ParseResult {
     pub ok: u64,
@@ -69,8 +82,6 @@ pub struct ParseResult {
     pub max_ts: u64,
 }
 
-/// Parse every newline-delimited record in `chunk`, appending valid events
-/// to `batches[shard]`.
 /// Events stamped more than this far in the future are rejected: one bad
 /// client clock must not advance the watermark and close every window early.
 const MAX_FUTURE_SKEW_MS: u64 = 60_000;
@@ -83,6 +94,8 @@ fn ts_ceiling() -> u64 {
     now + MAX_FUTURE_SKEW_MS
 }
 
+/// Parse every newline-delimited record in `chunk`, appending valid events
+/// to `batches[shard]`.
 pub fn parse_chunk(
     chunk: &[u8],
     hasher: &ahash::RandomState,

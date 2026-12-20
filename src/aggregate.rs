@@ -147,11 +147,13 @@ fn shard_worker(
     loop {
         match rx.recv_timeout(cfg.tick) {
             Ok(batch) => {
+                let total = batch.len() as u64;
                 let mut late = 0;
                 for ev in batch {
                     late += u64::from(!agg.ingest(ev));
                 }
                 Metrics::add(&METRICS.events_late, late);
+                Metrics::add(&METRICS.events_aggregated, total - late);
                 last_data = Instant::now();
             }
             Err(flume::RecvTimeoutError::Timeout) => {}
