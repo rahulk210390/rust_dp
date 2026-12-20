@@ -40,7 +40,9 @@ impl Metrics {
     }
 
     /// Prometheus text exposition format, served on `GET /metrics`.
-    pub fn render_prometheus(&self) -> String {
+    /// `chunks_in_flight` staying high means a parser is stuck and is holding
+    /// windows open.
+    pub fn render_prometheus(&self, chunks_in_flight: u64) -> String {
         let mut s = String::with_capacity(1024);
         let rows: [(&str, &str, &AtomicU64); 8] = [
             ("rust_dp_bytes_in_total", "counter", &self.bytes_in),
@@ -63,6 +65,10 @@ impl Metrics {
         for (name, kind, v) in rows {
             let _ = writeln!(s, "# TYPE {name} {kind}\n{name} {}", v.load(Relaxed));
         }
+        let _ = writeln!(
+            s,
+            "# TYPE rust_dp_chunks_in_flight gauge\nrust_dp_chunks_in_flight {chunks_in_flight}"
+        );
         s
     }
 }

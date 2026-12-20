@@ -6,31 +6,23 @@
 //!
 //! Time semantics:
 //! * Windows are `[start, start + window_ms)` in event time.
-//! * Watermark = (max event time seen by any parser) - allowed lateness.
-//!   A window is emitted once its end <= watermark.
+//! * Watermark = (max event time of the fully delivered part of the stream,
+//!   see `progress.rs`) - allowed lateness. A window is emitted once its
+//!   end <= watermark. A slow parser delays results; it never causes drops.
 //! * Events for a window that was already emitted are counted as late and
 //!   dropped (no duplicate or corrected results downstream).
-//! * If a shard sees no data for `idle_flush`, it emits everything it holds,
-//!   so results never get stuck when the stream goes quiet.
+//! * If a shard sees no data for `idle_flush` and no chunk is still being
+//!   processed, it emits everything it holds, so results never get stuck when the stream goes quiet.
 
 use crate::metrics::{METRICS, Metrics};
 use crate::model::{Event, Stats, WindowResult};
+use crate::progress::Progress;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 type KeyMap = HashMap<Box<str>, Stats, ahash::RandomState>;
-
-static MAX_EVENT_TS: AtomicU64 = AtomicU64::new(0);
-
-/// Called by parsers once per chunk (not per event) to advance event time.
-#[inline]
-pub fn observe_event_time(ts: u64) {
-    if ts != 0 {
-        MAX_EVENT_TS.fetch_max(ts, Relaxed);
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct WindowConfig {
@@ -111,15 +103,16 @@ pub fn spawn_shards(
     n: usize,
     cfg: WindowConfig,
     channel_cap: usize,
+    progress: Arc<Progress>,
     out_tx: flume::Sender<Vec<WindowResult>>,
 ) -> (Vec<flume::Sender<Vec<Event>>>, Vec<JoinHandle<()>>) {
     (0..n)
         .map(|i| {
             let (tx, rx) = flume::bounded(channel_cap);
-            let out = out_tx.clone();
+            let (out, progress) = (out_tx.clone(), progress.clone());
             let h = std::thread::Builder::new()
                 .name(format!("shard-{i}"))
-                .spawn(move || shard_worker(rx, out, cfg))
+                .spawn(move || shard_worker(rx, out, progress, cfg))
                 .expect("spawn shard thread");
             (tx, h)
         })
@@ -129,6 +122,7 @@ pub fn spawn_shards(
 fn shard_worker(
     rx: flume::Receiver<Vec<Event>>,
     out_tx: flume::Sender<Vec<WindowResult>>,
+    progress: Arc<Progress>,
     cfg: WindowConfig,
 ) {
     let mut agg = Aggregator::new(cfg.window_ms);
@@ -144,16 +138,20 @@ fn shard_worker(
         out_tx.send(std::mem::take(out)).is_ok()
     };
 
+    let ingest = |agg: &mut Aggregator, batch: Vec<Event>| {
+        let total = batch.len() as u64;
+        let mut late = 0;
+        for ev in batch {
+            late += u64::from(!agg.ingest(ev));
+        }
+        Metrics::add(&METRICS.events_late, late);
+        Metrics::add(&METRICS.events_aggregated, total - late);
+    };
+
     loop {
         match rx.recv_timeout(cfg.tick) {
             Ok(batch) => {
-                let total = batch.len() as u64;
-                let mut late = 0;
-                for ev in batch {
-                    late += u64::from(!agg.ingest(ev));
-                }
-                Metrics::add(&METRICS.events_late, late);
-                Metrics::add(&METRICS.events_aggregated, total - late);
+                ingest(&mut agg, batch);
                 last_data = Instant::now();
             }
             Err(flume::RecvTimeoutError::Timeout) => {}
@@ -161,11 +159,19 @@ fn shard_worker(
         }
         if last_check.elapsed() >= cfg.tick {
             last_check = Instant::now();
-            let watermark = MAX_EVENT_TS
-                .load(Relaxed)
+            // Order matters. Read progress first, then empty the queue: every
+            // batch covered by this watermark was queued before we read it.
+            let all_delivered = progress.in_flight() == 0;
+            let watermark = progress
+                .event_time()
                 .saturating_sub(cfg.allowed_lateness_ms);
+            for _ in 0..rx.len() {
+                let Ok(batch) = rx.try_recv() else { break };
+                ingest(&mut agg, batch);
+                last_data = Instant::now();
+            }
             agg.drain_closed(watermark, &mut out);
-            if !agg.is_empty() && last_data.elapsed() >= cfg.idle_flush {
+            if all_delivered && !agg.is_empty() && last_data.elapsed() >= cfg.idle_flush {
                 agg.drain_all(&mut out);
             }
             if !flush(&mut out) {

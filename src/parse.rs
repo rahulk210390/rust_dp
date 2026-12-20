@@ -7,10 +7,10 @@
 //! aggregation shard by key hash. Events are sent to shards in *batches*:
 //! one channel operation per chunk per shard, not per event.
 
-use crate::aggregate::observe_event_time;
 use crate::metrics::{METRICS, Metrics};
 use crate::model::{Event, RawEvent};
-use bytes::Bytes;
+use crate::progress::{Chunk, Progress};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 /// Fixed seeds: every worker must route a given key to the *same* shard.
@@ -20,35 +20,39 @@ pub fn router() -> ahash::RandomState {
 
 pub fn spawn_parsers(
     n: usize,
-    rx: flume::Receiver<Bytes>,
+    rx: flume::Receiver<Chunk>,
     shard_txs: Vec<flume::Sender<Vec<Event>>>,
+    progress: Arc<Progress>,
 ) -> Vec<JoinHandle<()>> {
     (0..n)
         .map(|i| {
-            let (rx, txs) = (rx.clone(), shard_txs.clone());
+            let (rx, txs, progress) = (rx.clone(), shard_txs.clone(), progress.clone());
             std::thread::Builder::new()
                 .name(format!("parse-{i}"))
-                .spawn(move || parse_worker(rx, txs))
+                .spawn(move || parse_worker(rx, txs, progress))
                 .expect("spawn parser thread")
         })
         .collect()
 }
 
-fn parse_worker(rx: flume::Receiver<Bytes>, shard_txs: Vec<flume::Sender<Vec<Event>>>) {
+fn parse_worker(
+    rx: flume::Receiver<Chunk>,
+    shard_txs: Vec<flume::Sender<Vec<Event>>>,
+    progress: Arc<Progress>,
+) {
     let hasher = router();
     let mut batches: Vec<Vec<Event>> = (0..shard_txs.len())
         .map(|_| Vec::with_capacity(1024))
         .collect();
 
     // Ends when every ingest sender is dropped and the channel is drained.
-    while let Ok(chunk) = rx.recv() {
+    while let Ok(Chunk { seq, data }) = rx.recv() {
         Metrics::add(&METRICS.chunks_in, 1);
         #[cfg(debug_assertions)]
-        test_stall(&chunk);
-        let r = parse_chunk(&chunk, &hasher, &mut batches, ts_ceiling());
+        test_stall(&data);
+        let r = parse_chunk(&data, &hasher, &mut batches, ts_ceiling());
         Metrics::add(&METRICS.events_ok, r.ok);
         Metrics::add(&METRICS.events_bad, r.bad);
-        observe_event_time(r.max_ts);
 
         for (tx, batch) in shard_txs.iter().zip(batches.iter_mut()) {
             if !batch.is_empty() {
@@ -61,6 +65,9 @@ fn parse_worker(rx: flume::Receiver<Bytes>, shard_txs: Vec<flume::Sender<Vec<Eve
                 }
             }
         }
+        // Only now may the watermark move past this chunk: its events are
+        // already in the shard queues.
+        progress.finish(seq, r.max_ts);
     }
 }
 
