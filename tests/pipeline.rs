@@ -146,7 +146,16 @@ fn event(key: &str, ts: u64) -> String {
 fn every_event_is_written_late_or_bad() {
     const CONNS: u64 = 4;
     const PER_CONN: u64 = 20_000;
-    let p = Pipeline::start("accounting", &["--idle-flush-ms", "500"], &[]);
+    // The 4 senders move through event time at their own pace, so one can
+    // fall seconds behind another. That is real out-of-order data and would
+    // correctly be late with the default 2 s lateness. This test is about
+    // accounting, so allow more lateness than the whole 10 s sweep; the idle
+    // flush then closes the windows.
+    let p = Pipeline::start(
+        "accounting",
+        &["--idle-flush-ms", "500", "--lateness-ms", "60000"],
+        &[],
+    );
     let t = base_ts();
 
     std::thread::scope(|s| {
