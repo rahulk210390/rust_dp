@@ -10,9 +10,12 @@ use tracing::info;
 pub struct Metrics {
     pub bytes_in: AtomicU64,
     pub chunks_in: AtomicU64,
+    /// Events parsed and validated (not yet aggregated or written).
     pub events_ok: AtomicU64,
     pub events_bad: AtomicU64,
     pub events_late: AtomicU64,
+    /// Events included in a window. Once drained: ok = aggregated + late.
+    pub events_aggregated: AtomicU64,
     pub windows_emitted: AtomicU64,
     pub connections: AtomicU64,
 }
@@ -23,6 +26,7 @@ pub static METRICS: Metrics = Metrics {
     events_ok: AtomicU64::new(0),
     events_bad: AtomicU64::new(0),
     events_late: AtomicU64::new(0),
+    events_aggregated: AtomicU64::new(0),
     windows_emitted: AtomicU64::new(0),
     connections: AtomicU64::new(0),
 };
@@ -36,14 +40,21 @@ impl Metrics {
     }
 
     /// Prometheus text exposition format, served on `GET /metrics`.
-    pub fn render_prometheus(&self) -> String {
+    /// `chunks_in_flight` staying high means a parser is stuck and is holding
+    /// windows open.
+    pub fn render_prometheus(&self, chunks_in_flight: u64) -> String {
         let mut s = String::with_capacity(1024);
-        let rows: [(&str, &str, &AtomicU64); 7] = [
+        let rows: [(&str, &str, &AtomicU64); 8] = [
             ("rust_dp_bytes_in_total", "counter", &self.bytes_in),
             ("rust_dp_chunks_in_total", "counter", &self.chunks_in),
             ("rust_dp_events_ok_total", "counter", &self.events_ok),
             ("rust_dp_events_bad_total", "counter", &self.events_bad),
             ("rust_dp_events_late_total", "counter", &self.events_late),
+            (
+                "rust_dp_events_aggregated_total",
+                "counter",
+                &self.events_aggregated,
+            ),
             (
                 "rust_dp_windows_emitted_total",
                 "counter",
@@ -54,6 +65,10 @@ impl Metrics {
         for (name, kind, v) in rows {
             let _ = writeln!(s, "# TYPE {name} {kind}\n{name} {}", v.load(Relaxed));
         }
+        let _ = writeln!(
+            s,
+            "# TYPE rust_dp_chunks_in_flight gauge\nrust_dp_chunks_in_flight {chunks_in_flight}"
+        );
         s
     }
 }

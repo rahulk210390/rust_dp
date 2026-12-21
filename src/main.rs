@@ -23,11 +23,13 @@ mod ingest;
 mod metrics;
 mod model;
 mod parse;
+mod progress;
 mod sink;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -102,6 +104,9 @@ struct GenArgs {
     /// Number of distinct keys.
     #[arg(long, default_value_t = 10_000)]
     keys: u64,
+    /// Key skew: 1 = uniform, 4 = about 10% of events hit one of 10k keys.
+    #[arg(long, default_value_t = 1.0)]
+    skew: f64,
 }
 
 fn main() -> Result<()> {
@@ -121,6 +126,7 @@ fn main() -> Result<()> {
                 rate: a.rate,
                 duration: Duration::from_secs(a.duration_secs),
                 keys: a.keys.max(1),
+                skew: a.skew.max(1.0),
             }))
         }
     }
@@ -140,11 +146,13 @@ fn run(a: RunArgs) -> Result<()> {
 
     // Build stages back-to-front. Each stage owns the only senders to the
     // next, so shutdown cascades naturally as channels disconnect.
+    let progress = Arc::new(progress::Progress::default());
     let (out_tx, out_rx) = flume::bounded(a.channel_cap);
     let sink_h = sink::spawn(sink::JsonlSink::open(&a.output)?, out_rx);
-    let (shard_txs, shard_hs) = aggregate::spawn_shards(shards, window, a.channel_cap, out_tx);
+    let (shard_txs, shard_hs) =
+        aggregate::spawn_shards(shards, window, a.channel_cap, progress.clone(), out_tx);
     let (chunk_tx, chunk_rx) = flume::bounded(a.channel_cap);
-    let parser_hs = parse::spawn_parsers(parsers, chunk_rx, shard_txs);
+    let parser_hs = parse::spawn_parsers(parsers, chunk_rx, shard_txs, progress.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(a.io_threads.max(1))
@@ -162,11 +170,12 @@ fn run(a: RunArgs) -> Result<()> {
             sd.cancel();
         });
         tokio::spawn(metrics::report(Duration::from_secs(1), shutdown.clone()));
-        tokio::spawn(serve_http(a.http, shutdown.clone()));
+        tokio::spawn(serve_http(a.http, progress.clone(), shutdown.clone()));
 
         let res = ingest::run_tcp(
             a.listen,
             chunk_tx,
+            progress.clone(),
             a.read_buf,
             shutdown.clone(),
             tracker.clone(),
@@ -185,19 +194,25 @@ fn run(a: RunArgs) -> Result<()> {
     }
     info!(
         "{}",
-        metrics::METRICS.render_prometheus().replace('\n', " | ")
+        metrics::METRICS
+            .render_prometheus(progress.in_flight())
+            .replace('\n', " | ")
     );
     info!("shutdown complete");
     Ok(())
 }
 
-async fn serve_http(addr: SocketAddr, shutdown: CancellationToken) {
+async fn serve_http(
+    addr: SocketAddr,
+    progress: Arc<progress::Progress>,
+    shutdown: CancellationToken,
+) {
     use axum::{Router, routing::get};
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route(
             "/metrics",
-            get(|| async { metrics::METRICS.render_prometheus() }),
+            get(move || async move { metrics::METRICS.render_prometheus(progress.in_flight()) }),
         );
     match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => {

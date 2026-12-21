@@ -4,8 +4,9 @@ Ingests newline-delimited JSON events over TCP, aggregates them into
 event-time tumbling windows per key (count/sum/min/max/mean), and writes
 results as they close. Exposes `/health` and Prometheus `/metrics`.
 
-**Measured on this machine (20 logical CPUs, generator on the same box):
-~20 M events/s, ~1.1 GB/s of JSON, 0 events lost.**
+**Measured on this machine** (Intel i9-12900H, 20 logical CPUs, generator on
+the same box over loopback, ~57-byte events, 2026-12-21): every event sent
+was written to the output, or counted as late or bad. See [Benchmarks](#benchmarks).
 
 ---
 
@@ -40,7 +41,7 @@ cargo install flamegraph       # flamegraphs (uses ETW/dtrace on Windows)
 ## 2. Build, test, run
 
 ```powershell
-cargo test                                   # unit tests
+cargo test                                   # unit + end-to-end tests
 cargo clippy --all-targets -- -D warnings    # lints
 cargo build --release                        # optimised binary: target\release\rust_dp.exe
 
@@ -84,11 +85,13 @@ Send your own data (one JSON object per line, `ts` = epoch ms):
 |---|---|
 | `src/ingest.rs` | Tokio TCP server; reads into 256 KB buffers, ships up to the last `\n` |
 | `src/parse.rs` | Parser threads: `memchr` line split, `serde_json` with borrowed keys, routing |
+| `src/progress.rs` | Chunk numbering; watermark over chunks fully delivered to the shards |
 | `src/aggregate.rs` | Shard threads: `BTreeMap<window, HashMap<key, Stats>>`, watermark, late drops |
 | `src/sink.rs` | `Sink` trait + JSONL implementation |
 | `src/metrics.rs` | Atomic counters, Prometheus text, throughput logger |
 | `src/generator.rs` | Load generator |
 | `src/main.rs` | CLI, wiring, graceful shutdown |
+| `tests/pipeline.rs` | End-to-end tests: sent vs written, stalled parser, idle flush, Ctrl+C |
 
 ### Why it's fast: the design rules
 
@@ -112,10 +115,15 @@ Send your own data (one JSON object per line, `ts` = epoch ms):
 ### Time semantics
 
 * Windows are `[start, start + window_ms)` in **event time** (`ts`), not arrival time.
-* Watermark = max event time seen − `--lateness-ms`. A window is emitted once its end ≤ watermark.
+* Watermark = max event time of the part of the stream already delivered to the shards
+  − `--lateness-ms`. Ingest numbers every chunk, and the watermark only covers the
+  consecutive run of finished chunks (`src/progress.rs`), so a slow parser delays
+  results instead of making in-order events late. A window is emitted once its end ≤ watermark.
 * Events for a window that was already emitted are counted as `late` and dropped.
 * Events more than 60 s in the future are rejected, so one bad clock can't close every window early.
-* If a shard gets no data for `--idle-flush-ms`, it flushes, so results never get stuck.
+* If a shard gets no data for `--idle-flush-ms` and no chunk is still in progress, it
+  flushes, so results never get stuck.
+* `rust_dp_chunks_in_flight` staying high means a parser is stuck and is holding windows open.
 
 ## 4. Tuning
 
@@ -126,6 +134,27 @@ Send your own data (one JSON object per line, `ts` = epoch ms):
 | `--io-threads` | 2 | Raise only for thousands of connections or TLS |
 | `--channel-cap` | 256 | Bigger absorbs bursts but uses more memory and adds latency |
 | `--window-ms` / `--lateness-ms` | 1000 / 2000 | End-to-end latency ≈ window + lateness |
+
+### Benchmarks
+
+Each line: events sent = window counts written to the output file, 0 late, 0 bad.
+Release build, 10,000 keys unless noted.
+
+| Load | Events/s | Sent = written | Peak memory |
+|---|---|---|---|
+| 4 connections, 10 s | 18.9 M | 188,954,000 | 27 MB |
+| 16 connections, 10 s | 26.5 M | 265,046,000 | 253 MB |
+| 16 connections, 60 s | 26.3 M | 1,577,716,000 | 232 MB |
+| 16 connections, skewed keys (`--skew 4`) | 25.1 M | 251,226,000 | 206 MB |
+| 16 connections, 1M keys | 16.9 M | 168,712,000 | 611 MB |
+| 4 connections, one parser stalled 3 s every 50 chunks | 18.9 M | 284,006,000 | 32 MB |
+
+* With 4 connections the load generator is the limit, not the pipeline: the input
+  queue stays nearly empty. Use `gen --conns 16` to load the pipeline itself.
+* Background programs can halve results on a laptop. Benchmark on an idle machine
+  and alternate builds when comparing.
+* The 1M-key drop comes mostly from one allocation per event for the key
+  (`Box<str>`) and the larger window state. That's the next optimisation.
 
 How to profile: `cargo build --release`, then `samply record .\target\release\rust_dp.exe run`.
 Always measure before optimising.

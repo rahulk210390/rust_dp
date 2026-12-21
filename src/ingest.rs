@@ -12,9 +12,11 @@
 //! Memory stays bounded no matter how fast data arrives.
 
 use crate::metrics::{METRICS, Metrics};
+use crate::progress::{Chunk, Progress};
 use anyhow::{Result, bail};
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -27,7 +29,8 @@ const MAX_LINE: usize = 1 << 20;
 
 pub async fn run_tcp(
     addr: SocketAddr,
-    tx: flume::Sender<Bytes>,
+    tx: flume::Sender<Chunk>,
+    progress: Arc<Progress>,
     read_buf: usize,
     shutdown: CancellationToken,
     tracker: TaskTracker,
@@ -43,11 +46,11 @@ pub async fn run_tcp(
             },
         };
         let _ = sock.set_nodelay(true);
-        let (tx, sd) = (tx.clone(), shutdown.clone());
+        let (tx, progress, sd) = (tx.clone(), progress.clone(), shutdown.clone());
         tracker.spawn(async move {
             METRICS.connections.fetch_add(1, Relaxed);
             debug!(%peer, "connected");
-            if let Err(e) = handle_conn(sock, tx, read_buf, sd).await {
+            if let Err(e) = handle_conn(sock, tx, progress, read_buf, sd).await {
                 warn!(%peer, error = %e, "connection closed with error");
             }
             METRICS.connections.fetch_sub(1, Relaxed);
@@ -58,7 +61,8 @@ pub async fn run_tcp(
 
 async fn handle_conn(
     mut sock: TcpStream,
-    tx: flume::Sender<Bytes>,
+    tx: flume::Sender<Chunk>,
+    progress: Arc<Progress>,
     read_buf: usize,
     shutdown: CancellationToken,
 ) -> Result<()> {
@@ -78,7 +82,7 @@ async fn handle_conn(
 
         match memchr::memrchr(b'\n', &buf) {
             Some(pos) => {
-                let chunk = buf.split_to(pos + 1).freeze();
+                let chunk = progress.number(buf.split_to(pos + 1).freeze());
                 if tx.send_async(chunk).await.is_err() {
                     return Ok(()); // pipeline is shutting down
                 }
@@ -89,7 +93,7 @@ async fn handle_conn(
     }
     // Final partial line (no trailing newline) on EOF / shutdown.
     if !buf.is_empty() {
-        let _ = tx.send_async(buf.freeze()).await;
+        let _ = tx.send_async(progress.number(buf.freeze())).await;
     }
     Ok(())
 }
