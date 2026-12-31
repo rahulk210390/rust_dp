@@ -6,9 +6,13 @@
 //! SIMD `memchr`, decode with zero-copy borrows, and route each event to an
 //! aggregation shard by key hash. Events are sent to shards in *batches*:
 //! one channel operation per chunk per shard, not per event.
+//!
+//! Binary chunks (`binary.rs`) skip text decoding: each 24-byte record is
+//! read directly, then validated and routed exactly like a JSON event.
 
+use crate::binary::{self, RECORD_LEN};
 use crate::metrics::{METRICS, Metrics};
-use crate::model::{Event, RawEvent};
+use crate::model::{Event, Format, Key, RawEvent};
 use crate::progress::{Chunk, Progress};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -46,11 +50,20 @@ fn parse_worker(
         .collect();
 
     // Ends when every ingest sender is dropped and the channel is drained.
-    while let Ok(Chunk { seq, data }) = rx.recv() {
+    while let Ok(Chunk { seq, format, data }) = rx.recv() {
         Metrics::add(&METRICS.chunks_in, 1);
-        #[cfg(debug_assertions)]
-        test_stall(&data);
-        let r = parse_chunk(&data, &hasher, &mut batches, ts_ceiling());
+        let r = match format {
+            Format::Ndjson => {
+                #[cfg(debug_assertions)]
+                test_stall(&data);
+                parse_chunk(&data, &hasher, &mut batches, ts_ceiling())
+            }
+            Format::Binary => {
+                let r = parse_binary_chunk(&data, &hasher, &mut batches, ts_ceiling());
+                Metrics::add(&METRICS.events_bin, r.ok);
+                r
+            }
+        };
         Metrics::add(&METRICS.events_ok, r.ok);
         Metrics::add(&METRICS.events_bad, r.bad);
 
@@ -109,7 +122,6 @@ pub fn parse_chunk(
     batches: &mut [Vec<Event>],
     ts_ceiling: u64,
 ) -> ParseResult {
-    let shards = batches.len() as u64;
     let mut r = ParseResult::default();
     let mut start = 0;
     let ends = memchr::memchr_iter(b'\n', chunk).chain(std::iter::once(chunk.len()));
@@ -124,19 +136,51 @@ pub fn parse_chunk(
         }
         match serde_json::from_slice::<RawEvent>(line) {
             Ok(ev) if ev.value.is_finite() && !ev.key.is_empty() && ev.ts <= ts_ceiling => {
-                let shard = (hasher.hash_one(&*ev.key) % shards) as usize;
-                r.max_ts = r.max_ts.max(ev.ts);
-                batches[shard].push(Event {
-                    key: ev.key.into(),
-                    value: ev.value,
-                    ts: ev.ts,
-                });
-                r.ok += 1;
+                let key = Key::Name(ev.key.into());
+                route(key, ev.value, ev.ts, hasher, batches, &mut r);
             }
             _ => r.bad += 1,
         }
     }
     r
+}
+
+/// Decode every 24-byte record in `chunk`. A trailing partial record (only
+/// possible at the end of a connection) counts as one bad event.
+pub fn parse_binary_chunk(
+    chunk: &[u8],
+    hasher: &ahash::RandomState,
+    batches: &mut [Vec<Event>],
+    ts_ceiling: u64,
+) -> ParseResult {
+    let mut r = ParseResult::default();
+    let (records, partial) = chunk.as_chunks::<RECORD_LEN>();
+    for rec in records {
+        let (id, value, ts) = binary::decode(rec);
+        if value.is_finite() && ts <= ts_ceiling {
+            route(Key::Id(id), value, ts, hasher, batches, &mut r);
+        } else {
+            r.bad += 1;
+        }
+    }
+    r.bad += u64::from(!partial.is_empty());
+    r
+}
+
+/// Append a valid event to its shard's batch.
+#[inline]
+fn route(
+    key: Key,
+    value: f64,
+    ts: u64,
+    hasher: &ahash::RandomState,
+    batches: &mut [Vec<Event>],
+    r: &mut ParseResult,
+) {
+    let shard = (hasher.hash_one(&key) % batches.len() as u64) as usize;
+    r.max_ts = r.max_ts.max(ts);
+    r.ok += 1;
+    batches[shard].push(Event { key, value, ts });
 }
 
 #[cfg(test)]
@@ -167,8 +211,8 @@ mod tests {
                 max_ts: 30
             }
         );
-        let keys: Vec<_> = b[0].iter().map(|e| &*e.key).collect();
-        assert_eq!(keys, ["a", "b", "d\"q"]);
+        let keys: Vec<_> = b[0].iter().map(|e| e.key.clone()).collect();
+        assert_eq!(keys, ["a".into(), "b".into(), "d\"q".into()]);
     }
 
     #[test]
@@ -182,5 +226,62 @@ mod tests {
             .collect();
         assert_eq!(used.len(), 1);
         assert_eq!(used[0].1.len(), 5);
+    }
+
+    fn run_bin(
+        records: &[(u64, f64, u64)],
+        extra: &[u8],
+        shards: usize,
+    ) -> (ParseResult, Vec<Vec<Event>>) {
+        let mut data = Vec::new();
+        for &(id, v, ts) in records {
+            binary::encode(&mut data, id, v, ts);
+        }
+        data.extend_from_slice(extra);
+        let mut b = vec![Vec::new(); shards];
+        let r = parse_binary_chunk(&data, &router(), &mut b, 1_000);
+        (r, b)
+    }
+
+    #[test]
+    fn decodes_binary_records() {
+        let records = [
+            (1, 1.5, 10),
+            (2, f64::NAN, 20),
+            (3, 2.0, 30),
+            (4, f64::INFINITY, 40),
+            (5, 1.0, 5_000), // too far in the future
+            (u64::MAX, -3.0, 20),
+        ];
+        let (r, b) = run_bin(&records, &[0xAB; 10], 1);
+        assert_eq!(
+            r,
+            ParseResult {
+                ok: 3,
+                bad: 4, // NaN, Inf, future ts, 10-byte partial record
+                max_ts: 30
+            }
+        );
+        let got: Vec<_> = b[0]
+            .iter()
+            .map(|e| (e.key.clone(), e.value, e.ts))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Key::Id(1), 1.5, 10),
+                (Key::Id(3), 2.0, 30),
+                (Key::Id(u64::MAX), -3.0, 20)
+            ]
+        );
+    }
+
+    #[test]
+    fn same_id_always_routes_to_same_shard() {
+        let (r, b) = run_bin(&[(7, 1.0, 1); 5], &[], 8);
+        assert_eq!(r.ok, 5);
+        let used: Vec<_> = b.iter().filter(|v| !v.is_empty()).collect();
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].len(), 5);
     }
 }

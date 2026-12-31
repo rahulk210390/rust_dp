@@ -15,14 +15,14 @@
 //!   processed, it emits everything it holds, so results never get stuck when the stream goes quiet.
 
 use crate::metrics::{METRICS, Metrics};
-use crate::model::{Event, Stats, WindowResult};
+use crate::model::{Event, Key, Stats, WindowResult};
 use crate::progress::Progress;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-type KeyMap = HashMap<Box<str>, Stats, ahash::RandomState>;
+type KeyMap = HashMap<Key, Stats, ahash::RandomState>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WindowConfig {
@@ -227,7 +227,7 @@ mod tests {
             ),
             (2, 4.0, 1.0, 3.0, 2.0)
         );
-        assert_eq!((&*out[1].key, out[1].count), ("b", 1));
+        assert_eq!((&out[1].key, out[1].count), (&"b".into(), 1));
         assert!(!a.is_empty(), "window [1000,2000) still open");
     }
 

@@ -8,14 +8,17 @@
 //!
 //! The lock is taken once per chunk (thousands of events), never per event.
 
+use crate::model::Format;
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-/// A numbered piece of the input stream, holding whole lines.
+/// A numbered piece of the input stream, holding whole lines (NDJSON) or
+/// whole records (binary).
 pub struct Chunk {
     pub seq: u64,
+    pub format: Format,
     pub data: Bytes,
 }
 
@@ -34,9 +37,10 @@ pub struct Progress {
 impl Progress {
     /// Number a chunk. Every numbered chunk must be passed to `finish`,
     /// otherwise the watermark stops (only acceptable during shutdown).
-    pub fn number(&self, data: Bytes) -> Chunk {
+    pub fn number(&self, format: Format, data: Bytes) -> Chunk {
         Chunk {
             seq: self.issued.fetch_add(1, SeqCst),
+            format,
             data,
         }
     }
@@ -77,7 +81,7 @@ mod tests {
     fn event_time_waits_for_earlier_chunks() {
         let p = Progress::default();
         for want in 0..4 {
-            assert_eq!(p.number(Bytes::new()).seq, want);
+            assert_eq!(p.number(Format::Ndjson, Bytes::new()).seq, want);
         }
         p.finish(0, 100);
         assert_eq!(p.event_time(), 100);
