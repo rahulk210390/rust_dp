@@ -12,6 +12,10 @@ pub struct Metrics {
     pub chunks_in: AtomicU64,
     /// Events parsed and validated (not yet aggregated or written).
     pub events_ok: AtomicU64,
+    /// Valid events from the binary port (also counted in `events_ok`).
+    pub events_bin: AtomicU64,
+    /// Binary connections closed because of a wrong header.
+    pub bin_rejected: AtomicU64,
     pub events_bad: AtomicU64,
     pub events_late: AtomicU64,
     /// Events included in a window. Once drained: ok = aggregated + late.
@@ -24,6 +28,8 @@ pub static METRICS: Metrics = Metrics {
     bytes_in: AtomicU64::new(0),
     chunks_in: AtomicU64::new(0),
     events_ok: AtomicU64::new(0),
+    events_bin: AtomicU64::new(0),
+    bin_rejected: AtomicU64::new(0),
     events_bad: AtomicU64::new(0),
     events_late: AtomicU64::new(0),
     events_aggregated: AtomicU64::new(0),
@@ -44,10 +50,12 @@ impl Metrics {
     /// windows open.
     pub fn render_prometheus(&self, chunks_in_flight: u64) -> String {
         let mut s = String::with_capacity(1024);
-        let rows: [(&str, &str, &AtomicU64); 8] = [
+        let rows: [(&str, &str, &AtomicU64); 10] = [
             ("rust_dp_bytes_in_total", "counter", &self.bytes_in),
             ("rust_dp_chunks_in_total", "counter", &self.chunks_in),
             ("rust_dp_events_ok_total", "counter", &self.events_ok),
+            ("rust_dp_events_bin_total", "counter", &self.events_bin),
+            ("rust_dp_bin_rejected_total", "counter", &self.bin_rejected),
             ("rust_dp_events_bad_total", "counter", &self.events_bad),
             ("rust_dp_events_late_total", "counter", &self.events_late),
             (

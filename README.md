@@ -1,8 +1,9 @@
 # rust_dp: real-time streaming data pipeline in Rust
 
-Ingests newline-delimited JSON events over TCP, aggregates them into
-event-time tumbling windows per key (count/sum/min/max/mean), and writes
-results as they close. Exposes `/health` and Prometheus `/metrics`.
+Ingests events over TCP, as newline-delimited JSON (port 9000) or fixed 24-byte
+binary records (port 9001), aggregates them into event-time tumbling windows per
+key (count/sum/min/max/mean), and writes results as they close. Exposes
+`/health` and Prometheus `/metrics`.
 
 **Measured on this machine** (Intel i9-12900H, 20 logical CPUs, generator on
 the same box over loopback, ~57-byte events, 2026-12-21): every event sent
@@ -66,14 +67,38 @@ Send your own data (one JSON object per line, `ts` = epoch ms):
 
 `RUST_LOG=debug` gives more logs. `rust_dp run --help` lists every option.
 
+### Binary port (fast path for trusted senders)
+
+Senders that can use numeric key ids can skip JSON entirely. Connect to port
+9001 (`--listen-bin`, or `--listen-bin off` to disable), send an 8-byte header
+once, then 24-byte records with no separators (all little-endian):
+
+```text
+header (once):  "RDPB" | version u16 = 1 | flags u16 = 0
+record:         key_id u64 | value f64 | ts u64 (epoch ms)
+```
+
+```powershell
+.\target\release\rust_dp.exe gen --format binary --conns 16 --duration-secs 10
+```
+
+* Results for id keys use `"key_id": 7` instead of `"key"`. Id `7` and the JSON
+  key `"7"` are different keys.
+* Same rules as JSON: non-finite values and timestamps more than 60 s ahead count as
+  bad. A record cut off at the end of a connection counts as one bad event.
+* A wrong or incomplete header closes the connection and increments
+  `rust_dp_bin_rejected_total`. A connection that sends nothing (a health check) is ignored.
+* There is no authentication on either port yet; only expose 9001 to trusted senders.
+
 ## 3. Architecture
 
 ```text
  TCP clients ──► [ingest: tokio, 2 I/O threads]   async, adaptive batching
-                       │ Bytes chunks (zero-copy)         bounded MPMC channel
-                       ▼
-                 [parse × P: OS threads]          SIMD line split, zero-copy JSON,
-                       │ Vec<Event> per shard          hash(key) → shard
+  :9000 NDJSON         │ Bytes chunks (zero-copy)         bounded MPMC channel
+  :9001 binary         ▼
+                 [parse × P: OS threads]          JSON: SIMD line split, zero-copy decode
+                       │ Vec<Event> per shard     binary: read 24-byte records directly
+                       ▼                          then hash(key) → shard
                        ▼
                  [shard × S: OS threads]          owns its keys; no locks
                        │ Vec<WindowResult>             event-time windows + watermark
@@ -83,15 +108,16 @@ Send your own data (one JSON object per line, `ts` = epoch ms):
 
 | File | Role |
 |---|---|
-| `src/ingest.rs` | Tokio TCP server; reads into 256 KB buffers, ships up to the last `\n` |
-| `src/parse.rs` | Parser threads: `memchr` line split, `serde_json` with borrowed keys, routing |
+| `src/ingest.rs` | Tokio TCP servers; read into 256 KB buffers, ship up to the last `\n` (JSON) or whole record (binary) |
+| `src/binary.rs` | Binary wire format: header, 24-byte record encode/decode |
+| `src/parse.rs` | Parser threads: `memchr` line split + `serde_json`, or binary decode; validation, routing |
 | `src/progress.rs` | Chunk numbering; watermark over chunks fully delivered to the shards |
 | `src/aggregate.rs` | Shard threads: `BTreeMap<window, HashMap<key, Stats>>`, watermark, late drops |
 | `src/sink.rs` | `Sink` trait + JSONL implementation |
 | `src/metrics.rs` | Atomic counters, Prometheus text, throughput logger |
 | `src/generator.rs` | Load generator |
 | `src/main.rs` | CLI, wiring, graceful shutdown |
-| `tests/pipeline.rs` | End-to-end tests: sent vs written, stalled parser, idle flush, Ctrl+C |
+| `tests/pipeline.rs` | End-to-end tests: sent vs written (JSON and binary), bad headers, partial records, mixed ports, stalled parser, idle flush, Ctrl+C |
 
 ### Why it's fast: the design rules
 
@@ -129,7 +155,8 @@ Send your own data (one JSON object per line, `ts` = epoch ms):
 
 | Knob | Default | Notes |
 |---|---|---|
-| `--parsers` | CPUs/2 | Main throughput lever (JSON parsing is the hot spot) |
+| `--parsers` | CPUs/2 | Main throughput lever for JSON (parsing is the hot spot) |
+| `--listen-bin` | `0.0.0.0:9001` | Binary port, or `off` |
 | `--shards` | CPUs/4 | Raise for many keys / heavy per-key state |
 | `--io-threads` | 2 | Raise only for thousands of connections or TLS |
 | `--channel-cap` | 256 | Bigger absorbs bursts but uses more memory and adds latency |
@@ -155,6 +182,28 @@ Release build, 10,000 keys unless noted.
   and alternate builds when comparing.
 * The 1M-key drop comes mostly from one allocation per event for the key
   (`Box<str>`) and the larger window state. That's the next optimisation.
+
+#### Binary port vs JSON (2026-12-31)
+
+Same machine and method: every run reconciled (sent = written, 0 late, 0 bad),
+median of 3 interleaved runs, 10 s each, generator on the same machine.
+
+| Load | JSON | Binary | Speed-up |
+|---|---|---|---|
+| 4 connections, 10k keys | 18.5 M/s | **199 M/s** | 10.7× |
+| 16 connections, 10k keys | 27.7 M/s | **217 M/s** | 7.8× |
+| 4 connections, 1M keys | 17.9 M/s | **78.7 M/s** | 4.4× |
+| 16 connections, 1M keys | 17.0 M/s | **75.1 M/s** | 4.4× |
+
+* Largest single run: 2,313,032,000 binary events sent and written in 10 s.
+* Peak memory, binary, 16 connections: 74 MB (10k keys), 609 MB (1M keys).
+* Adding the binary port did not slow JSON down: 16 connections, 5 interleaved runs
+  against the previous build, median 25.5 M/s vs 25.3 M/s.
+* With 1M keys, aggregation is now the limit (a hash table with 1M keys per window
+  doesn't fit in CPU cache), so the speed-up is smaller.
+* Binary records are 24 bytes vs ~57 for JSON, so the network carries ~2.4× less
+  data per event. 217 M/s is ~5 GB/s over loopback; a real network will be the
+  limit long before that.
 
 How to profile: `cargo build --release`, then `samply record .\target\release\rust_dp.exe run`.
 Always measure before optimising.

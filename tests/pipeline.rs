@@ -13,26 +13,26 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 struct Pipeline {
     child: Child,
     ingest: String,
+    bin: String,
     http: String,
     output: PathBuf,
 }
 
 impl Pipeline {
     fn start(name: &str, args: &[&str], env: &[(&str, &str)]) -> Self {
-        // Hold both listeners at once so the two ports are different.
-        let (a, b) = (
-            TcpListener::bind("127.0.0.1:0").unwrap(),
-            TcpListener::bind("127.0.0.1:0").unwrap(),
-        );
-        let ingest = a.local_addr().unwrap().to_string();
-        let http = b.local_addr().unwrap().to_string();
-        drop((a, b));
+        // Hold all listeners at once so the ports are different.
+        let ports: Vec<_> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let [ingest, bin, http] = [0, 1, 2].map(|i| ports[i].local_addr().unwrap().to_string());
+        drop(ports);
         let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.jsonl"));
         let _ = std::fs::remove_file(&output);
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust_dp"));
         cmd.args(["run", "--parsers", "4", "--shards", "3"])
-            .args(["--listen", &ingest, "--http", &http, "--output"])
+            .args(["--listen", &ingest, "--listen-bin", &bin])
+            .args(["--http", &http, "--output"])
             .arg(&output)
             .args(args)
             .envs(env.iter().copied())
@@ -50,11 +50,14 @@ impl Pipeline {
         let p = Self {
             child: cmd.spawn().unwrap(),
             ingest,
+            bin,
             http,
             output,
         };
         wait_until("server to start", || {
-            p.get("/health").is_some() && TcpStream::connect(&p.ingest).is_ok()
+            p.get("/health").is_some()
+                && TcpStream::connect(&p.ingest).is_ok()
+                && TcpStream::connect(&p.bin).is_ok()
         });
         p
     }
@@ -62,6 +65,14 @@ impl Pipeline {
     fn connect(&self) -> TcpStream {
         let s = TcpStream::connect(&self.ingest).unwrap();
         s.set_nodelay(true).unwrap();
+        s
+    }
+
+    /// Connect to the binary port and send the header.
+    fn connect_bin(&self) -> TcpStream {
+        let mut s = TcpStream::connect(&self.bin).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.write_all(BIN_HEADER).unwrap();
         s
     }
 
@@ -88,16 +99,18 @@ impl Pipeline {
             .unwrap()
     }
 
-    /// Sum of `count` per (key, window_start) in the output file. Panics if
-    /// a window was written twice.
+    /// Sum of `count` per (key, window_start) in the output file. Id keys
+    /// (`key_id`) appear as `#<id>`. Panics if a window was written twice.
     fn written(&self) -> HashMap<(String, u64), u64> {
         let mut m = HashMap::new();
         for line in std::fs::read_to_string(&self.output).unwrap().lines() {
             let v: serde_json::Value = serde_json::from_str(line).unwrap();
-            let id = (
-                v["key"].as_str().unwrap().to_owned(),
-                v["window_start"].as_u64().unwrap(),
-            );
+            let key = match (v["key"].as_str(), v["key_id"].as_u64()) {
+                (Some(name), None) => name.to_owned(),
+                (None, Some(id)) => format!("#{id}"),
+                _ => panic!("need exactly one of key / key_id: {line}"),
+            };
+            let id = (key, v["window_start"].as_u64().unwrap());
             let dup = m.insert(id.clone(), v["count"].as_u64().unwrap());
             assert!(dup.is_none(), "window written twice: {id:?}");
         }
@@ -140,6 +153,14 @@ fn base_ts() -> u64 {
 
 fn event(key: &str, ts: u64) -> String {
     format!("{{\"key\":\"{key}\",\"value\":1,\"ts\":{ts}}}\n")
+}
+
+/// Binary port header (spec §12.1): "RDPB", version 1, flags 0.
+const BIN_HEADER: &[u8] = b"RDPB\x01\x00\x00\x00";
+
+/// One 24-byte binary record, written independently of the server's code.
+fn record(key_id: u64, value: f64, ts: u64) -> Vec<u8> {
+    [key_id.to_le_bytes(), value.to_le_bytes(), ts.to_le_bytes()].concat()
 }
 
 #[test]
@@ -195,6 +216,139 @@ fn every_event_is_written_late_or_bad() {
         good + bad + 100,
         written + p.metric("events_late_total") + p.metric("events_bad_total")
     );
+}
+
+#[test]
+fn binary_every_event_is_written_late_or_bad() {
+    const CONNS: u64 = 4;
+    const PER_CONN: u64 = 20_000;
+    // Same plan as the JSON test above, over the binary port.
+    let p = Pipeline::start(
+        "bin_accounting",
+        &["--idle-flush-ms", "500", "--lateness-ms", "60000"],
+        &[],
+    );
+    let t = base_ts();
+
+    std::thread::scope(|s| {
+        for c in 0..CONNS {
+            let mut sock = p.connect_bin();
+            s.spawn(move || {
+                let mut buf = Vec::new();
+                for i in 0..PER_CONN {
+                    let ts = t + i * 10_000 / PER_CONN;
+                    buf.extend(record((i + c) % 100, 1.0, ts));
+                    if i % 1000 == 0 {
+                        buf.extend(record(1, f64::NAN, ts)); // bad
+                    }
+                    if buf.len() > 64 * 1024 {
+                        sock.write_all(&buf).unwrap();
+                        buf.clear();
+                    }
+                }
+                sock.write_all(&buf).unwrap();
+            });
+        }
+    });
+    let (good, bad) = (CONNS * PER_CONN, CONNS * PER_CONN / 1000);
+    wait_until("all windows to be written", || {
+        p.written().values().sum::<u64>() + p.metric("events_late_total") >= good
+    });
+
+    let mut sock = p.connect_bin();
+    let late: Vec<u8> = (0..100).flat_map(|i| record(i, 1.0, t)).collect();
+    sock.write_all(&late).unwrap();
+    wait_until("late events", || p.metric("events_late_total") >= 100);
+
+    let written: u64 = p.written().values().sum();
+    assert!(p.written().keys().all(|(k, _)| k.starts_with('#')));
+    assert_eq!(p.metric("events_bin_total"), good + 100);
+    assert_eq!(p.metric("events_bad_total"), bad);
+    assert_eq!(p.metric("events_late_total"), 100);
+    assert_eq!(p.metric("events_aggregated_total"), written);
+    assert_eq!(
+        good + bad + 100,
+        written + p.metric("events_late_total") + p.metric("events_bad_total")
+    );
+}
+
+#[test]
+fn binary_rejects_bad_header() {
+    let p = Pipeline::start("bin_bad_header", &["--idle-flush-ms", "200"], &[]);
+    let t = base_ts();
+    let bad_headers: [&[u8]; 3] = [
+        b"RDPB\x02\x00\x00\x00", // version 2
+        b"RDPB\x01\x00\x01\x00", // flags set
+        b"{\"key\":\"",          // JSON sent to the binary port
+    ];
+    for (n, h) in bad_headers.into_iter().enumerate() {
+        let mut s = TcpStream::connect(&p.bin).unwrap();
+        s.write_all(h).unwrap();
+        let _ = s.write_all(&record(1, 1.0, t)); // the server may already be gone
+        wait_until("rejection", || {
+            p.metric("bin_rejected_total") == n as u64 + 1
+        });
+    }
+    // Connecting and leaving without a byte is a probe, not a bad sender
+    // (the startup check in `Pipeline::start` already did this once).
+    drop(TcpStream::connect(&p.bin).unwrap());
+    // A header cut short by EOF is rejected.
+    TcpStream::connect(&p.bin)
+        .unwrap()
+        .write_all(b"RDP")
+        .unwrap();
+    wait_until("short header", || p.metric("bin_rejected_total") == 4);
+
+    // A correct sender still works afterwards.
+    p.connect_bin().write_all(&record(2, 1.0, t)).unwrap();
+    wait_until("good window", || {
+        p.written().contains_key(&("#2".into(), t))
+    });
+    assert_eq!(
+        p.metric("events_ok_total"),
+        1,
+        "nothing from rejected senders"
+    );
+    assert_eq!(p.written().len(), 1);
+}
+
+#[test]
+fn binary_partial_record_counts_as_bad() {
+    let p = Pipeline::start("bin_partial", &["--idle-flush-ms", "200"], &[]);
+    let t = base_ts();
+    let mut data: Vec<u8> = (0..3).flat_map(|i| record(i, 1.0, t)).collect();
+    data.extend([0xAB; 10]); // cut off mid-record
+    let mut sock = p.connect_bin();
+    sock.write_all(&data).unwrap();
+    drop(sock); // EOF
+    wait_until("partial record", || p.metric("events_bad_total") == 1);
+    wait_until("windows", || p.written().values().sum::<u64>() == 3);
+    assert_eq!(p.metric("events_ok_total"), 3);
+}
+
+#[test]
+fn json_and_binary_together() {
+    let p = Pipeline::start("mixed", &["--idle-flush-ms", "300"], &[]);
+    let t = base_ts();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut sock = p.connect();
+            let data: String = (0..1000).map(|_| event("7", t)).collect();
+            sock.write_all(data.as_bytes()).unwrap();
+        });
+        s.spawn(|| {
+            let mut sock = p.connect_bin();
+            let data: Vec<u8> = (0..1000).flat_map(|_| record(7, 1.0, t)).collect();
+            sock.write_all(&data).unwrap();
+        });
+    });
+    wait_until("both windows", || p.written().values().sum::<u64>() == 2000);
+    // Name "7" and id 7 are different keys (BIN-8).
+    let w = p.written();
+    assert_eq!(w[&("7".into(), t)], 1000);
+    assert_eq!(w[&("#7".into(), t)], 1000);
+    assert_eq!(p.metric("events_bin_total"), 1000);
+    assert_eq!(p.metric("events_ok_total"), 2000);
 }
 
 /// One parser stalls on a chunk while the others run ahead. The stalled
